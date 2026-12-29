@@ -1,0 +1,6 @@
+# Copiar a key.tusede.properties y completar con la clave de subida de TuSede.
+# No agregar key.tusede.properties ni el archivo .jks al repositorio.
+storePassword=REEMPLAZAR
+keyPassword=REEMPLAZAR
+keyAlias=upload
+storeFile=C:/ruta/segura/tusede-upload.jks

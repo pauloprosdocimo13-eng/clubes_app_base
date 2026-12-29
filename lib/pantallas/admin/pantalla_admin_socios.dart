@@ -1,6 +1,6 @@
 import 'dart:io';
 import 'dart:typed_data';
-import 'package:flutter/foundation.dart' show kIsWeb, mapEquals;
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -18,9 +18,53 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../configuracion/configuracion_app.dart';
 import '../../servicios/actividades_baja_socio.dart';
 import '../../servicios/descuentos_socio.dart';
+import '../../servicios/control_cobro_socio.dart';
 import '../../tusede/servicios/servicio_datos_club.dart';
 import 'pantalla_admin_formulario_familia.dart';
 import 'pantalla_admin_precios.dart';
+
+DateTime? _fechaAltaSocio(Map<String, dynamic> data) {
+  for (final campo in ['fecha_alta', 'creado_el']) {
+    final valor = data[campo];
+    if (valor is Timestamp) return valor.toDate();
+    if (valor is DateTime) return valor;
+    if (valor is String) {
+      final fecha = DateTime.tryParse(valor);
+      if (fecha != null) return fecha;
+    }
+  }
+  return null;
+}
+
+String _textoAntiguedadSocio(Map<String, dynamic> data) {
+  final alta = _fechaAltaSocio(data);
+  if (alta == null) return 'Antigüedad: fecha de alta no registrada';
+
+  final ahora = DateTime.now();
+  final fechaAlta = DateTime(alta.year, alta.month, alta.day);
+  final hoy = DateTime(ahora.year, ahora.month, ahora.day);
+  final fechaTexto = DateFormat('dd/MM/yyyy').format(fechaAlta);
+  if (fechaAlta.isAfter(hoy)) return 'Alta futura: $fechaTexto';
+
+  var meses = (hoy.year - fechaAlta.year) * 12 + hoy.month - fechaAlta.month;
+  if (hoy.day < fechaAlta.day) meses--;
+  meses = meses < 0 ? 0 : meses;
+
+  final anios = meses ~/ 12;
+  final mesesRestantes = meses % 12;
+  final duracion = <String>[];
+  if (anios > 0) {
+    duracion.add('$anios ${anios == 1 ? 'año' : 'años'}');
+  }
+  if (mesesRestantes > 0) {
+    duracion.add('$mesesRestantes ${mesesRestantes == 1 ? 'mes' : 'meses'}');
+  }
+  final textoDuracion = duracion.isEmpty
+      ? 'menos de un mes'
+      : duracion.join(' y ');
+
+  return 'Antigüedad: $textoDuracion • Alta: $fechaTexto';
+}
 
 class PantallaAdminSocios extends StatefulWidget {
   final ConfiguracionApp config;
@@ -34,6 +78,7 @@ class PantallaAdminSocios extends StatefulWidget {
 class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
   String _busqueda = "";
   bool _procesando = false;
+  bool _cobroAbierto = false;
 
   // Variables para los nuevos filtros
   String _filtroEstado = 'Todos'; // 'Todos', 'Al Día', 'Con Deuda'
@@ -97,6 +142,196 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
         ),
       ),
     ).then((_) => setState(() {}));
+  }
+
+  Future<void> _cambiarFamilia(String socioId) async {
+    if (_procesando) return;
+    setState(() => _procesando = true);
+    // Capturar las referencias mantiene toda la operación dentro del mismo club.
+    final socios = ServicioDatosClub.socios;
+    final auditoria = ServicioDatosClub.auditoriaSocios;
+    final usuario = ServicioDatosClub.usuarioAuthActual;
+    try {
+      final origen = await socios
+          .doc(socioId)
+          .get(const GetOptions(source: Source.server));
+      final datos = origen.data();
+      if (datos == null || datos['eliminado'] == true) {
+        throw StateError('Primero restaurá al socio desde la papelera.');
+      }
+      final dependientes = await socios
+          .where('familia_id', isEqualTo: socioId)
+          .get(const GetOptions(source: Source.server));
+      if (dependientes.docs.any((doc) => doc.id != socioId)) {
+        throw StateError(
+          'Este socio tiene integrantes a cargo, incluso puede haberlos en la papelera. Reasignalos antes de cambiar su familia.',
+        );
+      }
+      final titulares = await socios
+          .where('es_titular', isEqualTo: true)
+          .get(const GetOptions(source: Source.server));
+      final opciones = titulares.docs
+          .where(
+            (doc) =>
+                doc.id != socioId &&
+                doc.id != datos['familia_id'] &&
+                doc.data()['eliminado'] != true,
+          )
+          .toList();
+      opciones.sort(
+        (a, b) => '${a.data()['apellido']} ${a.data()['nombre']}'.compareTo(
+          '${b.data()['apellido']} ${b.data()['nombre']}',
+        ),
+      );
+      if (!mounted) return;
+      if (opciones.isEmpty) throw StateError('No hay otro titular disponible.');
+      String filtro = '';
+      final destinoId = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) => StatefulBuilder(
+          builder: (context, actualizar) {
+            final visibles = opciones.where((doc) {
+              final d = doc.data();
+              return '${d['apellido']} ${d['nombre']} ${d['dni']}'
+                  .toLowerCase()
+                  .contains(filtro);
+            }).toList();
+            return AlertDialog(
+              title: const Text('Elegir titular de la familia'),
+              content: SizedBox(
+                width: 460,
+                height: 360,
+                child: Column(
+                  children: [
+                    TextField(
+                      decoration: const InputDecoration(
+                        labelText: 'Buscar por nombre o DNI',
+                      ),
+                      onChanged: (valor) =>
+                          actualizar(() => filtro = valor.trim().toLowerCase()),
+                    ),
+                    const SizedBox(height: 12),
+                    Expanded(
+                      child: visibles.isEmpty
+                          ? const Center(child: Text('Sin coincidencias'))
+                          : ListView.builder(
+                              itemCount: visibles.length,
+                              itemBuilder: (context, index) {
+                                final doc = visibles[index];
+                                final d = doc.data();
+                                return ListTile(
+                                  leading: const Icon(Icons.family_restroom),
+                                  title: Text(
+                                    '${d['apellido']}, ${d['nombre']}',
+                                  ),
+                                  subtitle: Text('DNI: ${d['dni']}'),
+                                  onTap: () =>
+                                      Navigator.pop(dialogContext, doc.id),
+                                );
+                              },
+                            ),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: const Text('Cancelar'),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+      if (destinoId == null || !mounted) return;
+      final titular = opciones.firstWhere((doc) => doc.id == destinoId).data();
+      final confirmar = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Cambiar de familia'),
+          content: Text(
+            '${datos['apellido']}, ${datos['nombre']} pasará a ser integrante de la familia de ${titular['apellido']}, ${titular['nombre']} (DNI ${titular['dni']}).\n\nConservará su DNI, pagos, actividades, descuentos e historial.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Confirmar cambio'),
+            ),
+          ],
+        ),
+      );
+      if (confirmar != true) return;
+      // Revalidar después del diálogo; no excluir integrantes eliminados.
+      final asociados = await socios
+          .where('familia_id', isEqualTo: socioId)
+          .get(const GetOptions(source: Source.server));
+      if (asociados.docs.any((doc) => doc.id != socioId)) {
+        throw StateError(
+          'El socio tiene integrantes a cargo. Actualizá el padrón.',
+        );
+      }
+      await socios.firestore.runTransaction((tx) async {
+        final actual = await tx.get(origen.reference);
+        final destino = await tx.get(socios.doc(destinoId));
+        final a = actual.data();
+        final d = destino.data();
+        if (a == null ||
+            a['eliminado'] == true ||
+            a['familia_id'] != datos['familia_id'] ||
+            a['es_titular'] != datos['es_titular']) {
+          throw StateError(
+            'El socio cambió. Actualizá el padrón y volvé a intentar.',
+          );
+        }
+        if (d == null || d['eliminado'] == true || d['es_titular'] != true) {
+          throw StateError('El titular seleccionado ya no está disponible.');
+        }
+        tx.update(actual.reference, {
+          'familia_id': destinoId,
+          'es_titular': false,
+          'modificado_en': FieldValue.serverTimestamp(),
+          'modificado_por_uid': usuario?.uid ?? '',
+          'modificado_por_email': usuario?.email ?? '',
+        });
+        tx.set(auditoria.doc(), {
+          'accion': 'cambio_familia',
+          'socio_id': socioId,
+          'dni': a['dni'] ?? socioId,
+          'nombre': a['nombre'] ?? '',
+          'apellido': a['apellido'] ?? '',
+          'familia_id': destinoId,
+          'es_titular': false,
+          'usuario_uid': usuario?.uid ?? '',
+          'usuario_email': usuario?.email ?? '',
+          'fecha': FieldValue.serverTimestamp(),
+          'cambios': {
+            'familia_id': {'anterior': a['familia_id'], 'nuevo': destinoId},
+            'es_titular': {'anterior': a['es_titular'], 'nuevo': false},
+          },
+          'detalle':
+              'Reasignación a una familia existente conservando el registro del socio',
+        });
+      });
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Socio incorporado a la familia correctamente.'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo cambiar la familia: $e')),
+        );
+    } finally {
+      if (mounted) setState(() => _procesando = false);
+    }
   }
 
   void _irAConfigurarPrecios() {
@@ -1082,6 +1317,104 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
     }
   }
 
+  Future<void> _eliminarSocioDefinitivamente(
+    String docId,
+    Map<String, dynamic> data,
+  ) async {
+    if (_procesando) return;
+
+    final nombre = '${data['apellido'] ?? ''}, ${data['nombre'] ?? ''}'.trim();
+    final dni = (data['dni'] ?? docId).toString();
+    final confirmar = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Eliminar socio definitivamente'),
+        content: Text(
+          '$nombre\nDNI: $dni\n\n'
+          'Se eliminará el registro de la papelera y no se podrá restaurar. '
+          'El DNI quedará disponible para volver a dar de alta al socio. '
+          'Los movimientos y el historial de auditoría se conservarán. '
+          '¿Querés continuar?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor: Colors.red,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            icon: const Icon(Icons.delete_forever),
+            label: const Text('Eliminar definitivamente'),
+          ),
+        ],
+      ),
+    );
+    if (confirmar != true || !mounted) return;
+
+    setState(() => _procesando = true);
+    try {
+      final socios = ServicioDatosClub.socios;
+      final socioRef = socios.doc(docId);
+      final actual = await socioRef.get(
+        const GetOptions(source: Source.server),
+      );
+      final actualData = actual.data();
+      if (actualData == null || actualData['eliminado'] != true) {
+        throw StateError(
+          'El socio ya no está en la papelera. Actualizá la lista.',
+        );
+      }
+
+      final dependientes = await socios
+          .where('familia_id', isEqualTo: docId)
+          .get(const GetOptions(source: Source.server));
+      if (dependientes.docs.any((doc) => doc.id != docId)) {
+        throw StateError(
+          'Este socio tiene integrantes asociados, incluso puede haberlos en la papelera. '
+          'Eliminalos definitivamente o reasignalos antes de borrar al titular.',
+        );
+      }
+
+      final batch = ServicioDatosClub.firestore.batch();
+      batch.delete(socioRef);
+      _agregarAuditoriaAlBatch(
+        batch: batch,
+        db: ServicioDatosClub.firestore,
+        accion: 'eliminacion_permanente',
+        socioId: docId,
+        datosSocio: actualData,
+        cambios: {
+          'eliminado': {'anterior': true, 'nuevo': 'permanente'},
+        },
+        detalle: 'Socio eliminado definitivamente desde la papelera',
+      );
+      await batch.commit();
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Socio eliminado definitivamente. El DNI ya puede volver a utilizarse.',
+            ),
+            backgroundColor: Colors.green,
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo eliminar definitivamente: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _procesando = false);
+    }
+  }
+
   void _mostrarSociosEliminados() {
     Navigator.push(
       context,
@@ -1198,10 +1531,30 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
                           ],
                         ),
                       ),
-                      trailing: IconButton(
-                        icon: const Icon(Icons.restore, color: Colors.green),
-                        tooltip: "Restaurar socio",
-                        onPressed: () => _restaurarSocio(doc.id, data),
+                      trailing: Wrap(
+                        spacing: 2,
+                        children: [
+                          IconButton(
+                            icon: const Icon(Icons.restore, color: Colors.green),
+                            tooltip: "Restaurar socio",
+                            onPressed: _procesando
+                                ? null
+                                : () => _restaurarSocio(doc.id, data),
+                          ),
+                          IconButton(
+                            icon: const Icon(
+                              Icons.delete_forever,
+                              color: Colors.red,
+                            ),
+                            tooltip: "Eliminar definitivamente y liberar DNI",
+                            onPressed: _procesando
+                                ? null
+                                : () => _eliminarSocioDefinitivamente(
+                                    doc.id,
+                                    data,
+                                  ),
+                          ),
+                        ],
                       ),
                     ),
                   );
@@ -1283,6 +1636,9 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
                 itemBuilder: (context, index) {
                   final data = docs[index].data();
                   final accion = (data['accion'] ?? 'modificacion').toString();
+                  final accionTexto = accion == 'eliminacion_permanente'
+                      ? 'ELIMINACIÓN DEFINITIVA'
+                      : accion.toUpperCase();
                   final fechaRaw = data['fecha'];
 
                   String fechaTexto = "Fecha no disponible";
@@ -1304,6 +1660,9 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
                   } else if (accion == 'restauracion') {
                     icono = Icons.restore;
                     color = Colors.orange;
+                  } else if (accion == 'eliminacion_permanente') {
+                    icono = Icons.delete_forever;
+                    color = Colors.red;
                   }
 
                   final cambiosRaw = data['cambios'];
@@ -1325,7 +1684,7 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
                         style: const TextStyle(fontWeight: FontWeight.bold),
                       ),
                       subtitle: Text(
-                        "${accion.toUpperCase()} • DNI: ${data['dni'] ?? data['socio_id'] ?? '-'}\n"
+                        "$accionTexto • DNI: ${data['dni'] ?? data['socio_id'] ?? '-'}\n"
                         "$fechaTexto • ${data['usuario_email'] ?? 'Desconocido'}",
                       ),
                       childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
@@ -1531,11 +1890,37 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
         ], text: "Aquí tenés tu recibo de pago de ${widget.config.nombreApp}.");
       }
     } catch (e) {
-      print("Error generando PDF: $e");
+      rethrow;
     }
   }
 
-  void _mostrarDialogoCobro(String docId, Map<String, dynamic> data) {
+  Future<void> _abrirCobro(String docId) async {
+    if (_cobroAbierto) return;
+    setState(() => _cobroAbierto = true);
+    try {
+      final doc = await ServicioDatosClub.socios
+          .doc(docId)
+          .get(const GetOptions(source: Source.server));
+      if (!mounted) return;
+      final data = doc.data();
+      if (data == null || data['eliminado'] == true) {
+        throw StateError('El socio no está disponible para cobrar.');
+      }
+      await _mostrarDialogoCobro(docId, data);
+    } catch (e) {
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo abrir el cobro: $e')),
+        );
+    } finally {
+      if (mounted) setState(() => _cobroAbierto = false);
+    }
+  }
+
+  Future<void> _mostrarDialogoCobro(
+    String docId,
+    Map<String, dynamic> data,
+  ) async {
     String ultimoMesPagoStr = data['ultimo_mes_pago'] ?? '';
     final esPrimerPago = ultimoMesPagoStr.isEmpty;
     final fechaBase = primerMesPendiente(data, DateTime.now());
@@ -1565,7 +1950,8 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
     final listaActividades = conceptosCobroSocio(data);
 
     final descPorActividad = DescuentosSocio.paraCobro(
-      data['descuentos_por_actividad'], listaActividades,
+      data['descuentos_por_actividad'],
+      listaActividades,
     );
     Map<String, TextEditingController> preciosEditables = {};
 
@@ -1585,8 +1971,12 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
 
     int cantidadMesesAPagar = 1;
     String metodoPago = 'Efectivo';
+    bool guardando = false;
+    bool intentoEnviado = false;
+    final operacionId = ServicioDatosClub.movimientos.doc().id;
 
-    showDialog(
+    await showDialog(
+      barrierDismissible: false,
       context: context,
       builder: (ctx) {
         return StatefulBuilder(
@@ -1605,330 +1995,418 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
                   (mesesCobrables[act] ?? 0);
             });
 
-            return AlertDialog(
-              title: Row(
-                children: [
-                  const Icon(Icons.payments, color: Colors.green),
-                  const SizedBox(width: 10),
-                  const Text("Registrar Cobro"),
-                ],
-              ),
-              content: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
+            return PopScope(
+              canPop: !guardando,
+              child: AlertDialog(
+                title: Row(
                   children: [
-                    Text(
-                      "${data['apellido']}, ${data['nombre']}",
-                      style: const TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 16,
-                      ),
-                    ),
-                    const Divider(),
-                    if (esPrimerPago)
-                      Container(
-                        margin: const EdgeInsets.only(bottom: 5),
-                        padding: const EdgeInsets.all(5),
-                        decoration: BoxDecoration(
-                          color: Colors.blue[50],
-                          borderRadius: BorderRadius.circular(5),
-                        ),
-                        child: const Text(
-                          "🔵 Primer cobro (desde alta)",
-                          style: TextStyle(fontSize: 11, color: Colors.blue),
-                        ),
-                      ),
-
-                    Container(
-                      padding: const EdgeInsets.all(10),
-                      decoration: BoxDecoration(
-                        color: Colors.yellow[50],
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: Colors.yellow[700]!),
-                      ),
-                      child: Row(
-                        children: [
-                          const Icon(
-                            Icons.calendar_month,
-                            size: 20,
-                            color: Colors.orange,
-                          ),
-                          const SizedBox(width: 8),
-                          const Expanded(
-                            child: Text(
-                              "Meses a adelantar:",
-                              style: TextStyle(fontWeight: FontWeight.bold),
-                            ),
-                          ),
-                          DropdownButton<int>(
-                            value: cantidadMesesAPagar,
-                            underline: const SizedBox(),
-                            items: List.generate(12, (i) => i + 1).map((e) {
-                              return DropdownMenuItem<int>(
-                                value: e,
-                                child: Text(
-                                  "$e mes${e > 1 ? 'es' : ''}",
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              );
-                            }).toList(),
-                            onChanged: (val) {
-                              setStateDialog(() {
-                                cantidadMesesAPagar = val!;
-                              });
-                            },
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-
-                    Row(
+                    const Icon(Icons.payments, color: Colors.green),
+                    const SizedBox(width: 10),
+                    const Text("Registrar Cobro"),
+                  ],
+                ),
+                content: AbsorbPointer(
+                  absorbing: guardando || intentoEnviado,
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text(
-                          "Inicia desde: ",
-                          style: TextStyle(fontSize: 14),
-                        ),
                         Text(
-                          nombreMesBase,
-                          style: TextStyle(
-                            fontSize: 15,
+                          "${data['apellido']}, ${data['nombre']}",
+                          style: const TextStyle(
                             fontWeight: FontWeight.bold,
-                            color: widget.config.colorPrimario,
+                            fontSize: 16,
                           ),
                         ),
-                      ],
-                    ),
-                    if (esDeuda)
-                      const Text(
-                        "⚠️ RECUPERANDO DEUDA",
-                        style: TextStyle(
-                          color: Colors.red,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 12,
-                        ),
-                      ),
-                    if (esAdelantado)
-                      const Text(
-                        "🟢 PAGO ADELANTADO",
-                        style: TextStyle(
-                          color: Colors.green,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 12,
-                        ),
-                      ),
-                    const SizedBox(height: 15),
-                    const Text(
-                      "Actividades (Precio x 1 Mes):",
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.bold,
-                        color: Colors.grey,
-                      ),
-                    ),
-                    const SizedBox(height: 5),
-
-                    if (historialBajas(data).isNotEmpty)
-                      const Text(
-                        'Se conserva la deuda previa. Durante la baja se suma solo Cuota Social; cada actividad muestra sus meses cobrables.',
-                      ),
-                    ...listaActividades.map((actividadCruda) {
-                      String act = actividadCruda.trim();
-                      int descActual = descPorActividad[act] ?? 0;
-
-                      return Container(
-                        margin: const EdgeInsets.symmetric(vertical: 4),
-                        padding: const EdgeInsets.all(8),
-                        decoration: BoxDecoration(
-                          color: Colors.grey[100],
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(color: Colors.grey[300]!),
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              flex: 2,
-                              child: Text(
-                                "$act (${mesesCobrables[act] ?? 0} mes/es)",
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 13,
-                                ),
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
+                        const Divider(),
+                        if (data['fecha_ultimo_cobro_real'] is Timestamp)
+                          Text(
+                            'Último cobro registrado: ${DateFormat('dd/MM/yyyy HH:mm').format((data['fecha_ultimo_cobro_real'] as Timestamp).toDate())}. Si buscás el comprobante, reimprimilo desde Caja y Finanzas.',
+                          ),
+                        if (esPrimerPago)
+                          Container(
+                            margin: const EdgeInsets.only(bottom: 5),
+                            padding: const EdgeInsets.all(5),
+                            decoration: BoxDecoration(
+                              color: Colors.blue[50],
+                              borderRadius: BorderRadius.circular(5),
+                            ),
+                            child: const Text(
+                              "🔵 Primer cobro (desde alta)",
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: Colors.blue,
                               ),
                             ),
-                            Expanded(
-                              flex: 2,
-                              child: Container(
-                                height: 35,
-                                margin: const EdgeInsets.symmetric(
-                                  horizontal: 5,
+                          ),
+
+                        Container(
+                          padding: const EdgeInsets.all(10),
+                          decoration: BoxDecoration(
+                            color: Colors.yellow[50],
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: Colors.yellow[700]!),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.calendar_month,
+                                size: 20,
+                                color: Colors.orange,
+                              ),
+                              const SizedBox(width: 8),
+                              const Expanded(
+                                child: Text(
+                                  "Meses a cobrar:",
+                                  style: TextStyle(fontWeight: FontWeight.bold),
                                 ),
-                                child: TextField(
-                                  controller: preciosEditables[act],
-                                  keyboardType: TextInputType.number,
-                                  decoration: InputDecoration(
-                                    prefixText: "\$ ",
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 5,
-                                      vertical: 0,
-                                    ),
-                                    filled: true,
-                                    fillColor: Colors.white,
-                                    border: OutlineInputBorder(
-                                      borderRadius: BorderRadius.circular(5),
-                                      borderSide: BorderSide(
-                                        color: Colors.grey[400]!,
+                              ),
+                              DropdownButton<int>(
+                                value: cantidadMesesAPagar,
+                                underline: const SizedBox(),
+                                items: List.generate(12, (i) => i + 1).map((e) {
+                                  return DropdownMenuItem<int>(
+                                    value: e,
+                                    child: Text(
+                                      "$e mes${e > 1 ? 'es' : ''}",
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
                                       ),
                                     ),
-                                  ),
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                  onChanged: (val) {
-                                    setStateDialog(() {});
-                                  },
-                                ),
+                                  );
+                                }).toList(),
+                                onChanged: (val) {
+                                  setStateDialog(() {
+                                    cantidadMesesAPagar = val!;
+                                  });
+                                },
                               ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+
+                        Row(
+                          children: [
+                            const Text(
+                              "Inicia desde: ",
+                              style: TextStyle(fontSize: 14),
                             ),
-                            Expanded(
-                              flex: 2,
-                              child: Container(
-                                height: 35,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 5,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: Colors.white,
-                                  borderRadius: BorderRadius.circular(5),
-                                  border: Border.all(color: Colors.grey[400]!),
-                                ),
-                                child: DropdownButtonHideUnderline(
-                                  child: DropdownButton<int>(
-                                    isExpanded: true,
-                                    value: descActual,
-                                    icon: const Icon(
-                                      Icons.arrow_drop_down,
-                                      size: 16,
-                                    ),
-                                    items: DescuentosSocio.opciones.map((d) {
-                                      return DropdownMenuItem<int>(
-                                        value: d,
-                                        child: Text(
-                                          d == 100
-                                              ? "Beca"
-                                              : (d == 0 ? "Sin Desc." : "$d%"),
-                                          style: TextStyle(
-                                            fontSize: 11,
-                                            color: d == 100
-                                                ? Colors.green
-                                                : Colors.black,
-                                            fontWeight: d == 100
-                                                ? FontWeight.bold
-                                                : FontWeight.normal,
-                                          ),
-                                        ),
-                                      );
-                                    }).toList(),
-                                    onChanged: (val) {
-                                      setStateDialog(() {
-                                        descPorActividad[act] = val!;
-                                      });
-                                    },
-                                  ),
-                                ),
+                            Text(
+                              nombreMesBase,
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.bold,
+                                color: widget.config.colorPrimario,
                               ),
                             ),
                           ],
                         ),
-                      );
-                    }).toList(),
-                    const SizedBox(height: 10),
-                    DropdownButtonFormField<String>(
-                      initialValue: metodoPago,
-                      decoration: const InputDecoration(
-                        labelText: 'Medio de pago',
-                        border: OutlineInputBorder(),
-                      ),
-                      items: ['Efectivo', 'Mercado Pago', 'Transferencia', 'Tarjeta']
-                          .map((medio) => DropdownMenuItem(value: medio, child: Text(medio)))
-                          .toList(),
-                      onChanged: (valor) {
-                        if (valor != null) setStateDialog(() => metodoPago = valor);
-                      },
-                    ),
-                    const SizedBox(height: 10),
-                    const Text(
-                      'Al confirmar el pago, los descuentos y becas quedan guardados para los próximos cobros. Elegí "Sin Desc." para quitarlos.',
-                      style: TextStyle(fontSize: 12),
-                    ),
-                    const SizedBox(height: 8),
-                    const Divider(thickness: 2),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
+                        if (esDeuda)
+                          const Text(
+                            "⚠️ RECUPERANDO DEUDA",
+                            style: TextStyle(
+                              color: Colors.red,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12,
+                            ),
+                          ),
+                        if (esAdelantado)
+                          const Text(
+                            "🟢 PAGO ADELANTADO",
+                            style: TextStyle(
+                              color: Colors.green,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12,
+                            ),
+                          ),
+                        const SizedBox(height: 15),
                         const Text(
-                          "TOTAL A COBRAR:",
+                          "Actividades (Precio x 1 Mes):",
                           style: TextStyle(
+                            fontSize: 13,
                             fontWeight: FontWeight.bold,
-                            fontSize: 14,
+                            color: Colors.grey,
                           ),
                         ),
-                        Text(
-                          "\$${montoTotalFinal.toStringAsFixed(0)}",
-                          style: const TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 22,
-                            color: Colors.green,
+                        const SizedBox(height: 5),
+
+                        if (historialBajas(data).isNotEmpty)
+                          const Text(
+                            'Se conserva la deuda previa. Durante la baja se suma solo Cuota Social; cada actividad muestra sus meses cobrables.',
                           ),
+                        ...listaActividades.map((actividadCruda) {
+                          String act = actividadCruda.trim();
+                          int descActual = descPorActividad[act] ?? 0;
+
+                          return Container(
+                            margin: const EdgeInsets.symmetric(vertical: 4),
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: Colors.grey[100],
+                              borderRadius: BorderRadius.circular(8),
+                              border: Border.all(color: Colors.grey[300]!),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  flex: 2,
+                                  child: Text(
+                                    "$act (${mesesCobrables[act] ?? 0} mes/es)",
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 13,
+                                    ),
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ),
+                                Expanded(
+                                  flex: 2,
+                                  child: Container(
+                                    height: 35,
+                                    margin: const EdgeInsets.symmetric(
+                                      horizontal: 5,
+                                    ),
+                                    child: TextField(
+                                      controller: preciosEditables[act],
+                                      keyboardType: TextInputType.number,
+                                      decoration: InputDecoration(
+                                        prefixText: "\$ ",
+                                        contentPadding:
+                                            const EdgeInsets.symmetric(
+                                              horizontal: 5,
+                                              vertical: 0,
+                                            ),
+                                        filled: true,
+                                        fillColor: Colors.white,
+                                        border: OutlineInputBorder(
+                                          borderRadius: BorderRadius.circular(
+                                            5,
+                                          ),
+                                          borderSide: BorderSide(
+                                            color: Colors.grey[400]!,
+                                          ),
+                                        ),
+                                      ),
+                                      style: const TextStyle(
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                      onChanged: (val) {
+                                        setStateDialog(() {});
+                                      },
+                                    ),
+                                  ),
+                                ),
+                                Expanded(
+                                  flex: 2,
+                                  child: Container(
+                                    height: 35,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 5,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: Colors.white,
+                                      borderRadius: BorderRadius.circular(5),
+                                      border: Border.all(
+                                        color: Colors.grey[400]!,
+                                      ),
+                                    ),
+                                    child: DropdownButtonHideUnderline(
+                                      child: DropdownButton<int>(
+                                        isExpanded: true,
+                                        value: descActual,
+                                        icon: const Icon(
+                                          Icons.arrow_drop_down,
+                                          size: 16,
+                                        ),
+                                        items: DescuentosSocio.opciones.map((
+                                          d,
+                                        ) {
+                                          return DropdownMenuItem<int>(
+                                            value: d,
+                                            child: Text(
+                                              d == 100
+                                                  ? "Beca"
+                                                  : (d == 0
+                                                        ? "Sin Desc."
+                                                        : "$d%"),
+                                              style: TextStyle(
+                                                fontSize: 11,
+                                                color: d == 100
+                                                    ? Colors.green
+                                                    : Colors.black,
+                                                fontWeight: d == 100
+                                                    ? FontWeight.bold
+                                                    : FontWeight.normal,
+                                              ),
+                                            ),
+                                          );
+                                        }).toList(),
+                                        onChanged: (val) {
+                                          setStateDialog(() {
+                                            descPorActividad[act] = val!;
+                                          });
+                                        },
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          );
+                        }).toList(),
+                        const SizedBox(height: 10),
+                        DropdownButtonFormField<String>(
+                          initialValue: metodoPago,
+                          decoration: const InputDecoration(
+                            labelText: 'Medio de pago',
+                            border: OutlineInputBorder(),
+                          ),
+                          items:
+                              [
+                                    'Efectivo',
+                                    'Mercado Pago',
+                                    'Transferencia',
+                                    'Tarjeta',
+                                  ]
+                                  .map(
+                                    (medio) => DropdownMenuItem(
+                                      value: medio,
+                                      child: Text(medio),
+                                    ),
+                                  )
+                                  .toList(),
+                          onChanged: (valor) {
+                            if (valor != null)
+                              setStateDialog(() => metodoPago = valor);
+                          },
+                        ),
+                        const SizedBox(height: 10),
+                        const Text(
+                          'Al confirmar el pago, los descuentos y becas quedan guardados para los próximos cobros. Elegí "Sin Desc." para quitarlos.',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                        const SizedBox(height: 8),
+                        const Divider(thickness: 2),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            const Text(
+                              "TOTAL A COBRAR:",
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 14,
+                              ),
+                            ),
+                            Text(
+                              "\$${montoTotalFinal.toStringAsFixed(0)}",
+                              style: const TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 22,
+                                color: Colors.green,
+                              ),
+                            ),
+                          ],
                         ),
                       ],
                     ),
-                  ],
-                ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text("CANCELAR"),
-                ),
-                ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.green,
-                    foregroundColor: Colors.white,
                   ),
-                  icon: const Icon(Icons.check),
-                  label: const Text("CONFIRMAR PAGO"),
-                  onPressed: () {
-                    if (montoTotalFinal >= 0) {
-                      _procesarPago(
-                        docId,
-                        data,
-                        fechaBase,
-                        descPorActividad,
-                        preciosEditables,
-                        nombreMesBase,
-                        cantidadMesesAPagar,
-                        metodoPago,
-                      );
-                      Navigator.pop(ctx);
-                    }
-                  },
                 ),
-              ],
+                actions: [
+                  TextButton(
+                    onPressed: guardando ? null : () => Navigator.pop(ctx),
+                    child: const Text("CANCELAR"),
+                  ),
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.green,
+                      foregroundColor: Colors.white,
+                    ),
+                    icon: const Icon(Icons.check),
+                    label: Text(
+                      guardando ? 'REGISTRANDO COBRO…' : 'CONFIRMAR PAGO',
+                    ),
+                    onPressed: guardando
+                        ? null
+                        : () async {
+                            if (guardando ||
+                                !montoTotalFinal.isFinite ||
+                                montoTotalFinal < 0)
+                              return;
+                            setStateDialog(() => guardando = true);
+                            final fin = DateTime(
+                              fechaBase.year,
+                              fechaBase.month + cantidadMesesAPagar - 1,
+                            );
+                            final periodo =
+                                '$nombreMesBase a ${meses[fin.month - 1]} ${fin.year}';
+                            final adelanta = fin.isAfter(mesActual);
+                            final confirmar = await showDialog<bool>(
+                              context: ctx,
+                              builder: (confirmContext) => AlertDialog(
+                                title: Text(
+                                  adelanta
+                                      ? 'Confirmar pago adelantado'
+                                      : 'Confirmar cobro',
+                                ),
+                                content: Text(
+                                  '${data['apellido']}, ${data['nombre']}\nPeríodo: $periodo\nTotal: \$${montoTotalFinal.toStringAsFixed(2)} · $metodoPago\n\n${adelanta ? "Incluye meses futuros. Verificá que el socio quiera adelantarlos.\n\n" : ""}Si ya registraste este pago, cancelá y buscá el comprobante en Caja y Finanzas.',
+                                ),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () =>
+                                        Navigator.pop(confirmContext, false),
+                                    child: const Text('Volver'),
+                                  ),
+                                  FilledButton(
+                                    onPressed: () =>
+                                        Navigator.pop(confirmContext, true),
+                                    child: const Text('Registrar este pago'),
+                                  ),
+                                ],
+                              ),
+                            );
+                            if (!ctx.mounted) return;
+                            if (confirmar != true) {
+                              setStateDialog(() => guardando = false);
+                              return;
+                            }
+                            setStateDialog(() => intentoEnviado = true);
+                            final registrado = await _procesarPago(
+                              docId,
+                              data,
+                              fechaBase,
+                              Map<String, int>.from(descPorActividad),
+                              preciosEditables,
+                              nombreMesBase,
+                              cantidadMesesAPagar,
+                              metodoPago,
+                              operacionId,
+                            );
+                            if (!ctx.mounted) return;
+                            if (registrado) {
+                              Navigator.pop(ctx);
+                            } else {
+                              setStateDialog(() => guardando = false);
+                            }
+                          },
+                  ),
+                ],
+              ),
             );
           },
         );
       },
     );
+    for (final controller in preciosEditables.values) {
+      controller.dispose();
+    }
   }
 
-  Future<void> _procesarPago(
+  Future<bool> _procesarPago(
     String docId,
     Map<String, dynamic> socioData,
     DateTime mesBasePagado,
@@ -1937,7 +2415,9 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
     String nombreMesFormateado,
     int cantidadMeses,
     String metodoPago,
+    String operacionId,
   ) async {
+    bool pagoConfirmado = false;
     try {
       final db = ServicioDatosClub.firestore;
       final userAdmin = ServicioDatosClub.usuarioAuthActual;
@@ -1951,33 +2431,27 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
       String nuevoUltimoMesStr =
           "${mesFinalCubierto.year}-${mesFinalCubierto.month.toString().padLeft(2, '0')}";
 
-      WriteBatch batch = db.batch();
+      final socioRef = ServicioDatosClub.socios.doc(docId);
+      final movimientos = ServicioDatosClub.movimientos;
+      final auditoria = ServicioDatosClub.auditoriaSocios;
+      final escrituras =
+          <DocumentReference<Map<String, dynamic>>, Map<String, dynamic>>{};
 
-      final descuentosAnteriores = DescuentosSocio.leer(socioData['descuentos_por_actividad']);
+      final descuentosAnteriores = DescuentosSocio.leer(
+        socioData['descuentos_por_actividad'],
+      );
       final descuentosGuardados = {
         ...descuentosAnteriores,
         ...DescuentosSocio.leer(descuentosActividades),
       };
-      if (!mapEquals(descuentosAnteriores, descuentosGuardados)) {
-        _agregarAuditoriaAlBatch(
-          batch: batch,
-          db: db,
-          accion: 'modificacion',
-          socioId: docId,
-          datosSocio: socioData,
-          cambios: {'descuentos_por_actividad': {
-            'anterior': descuentosAnteriores, 'nuevo': descuentosGuardados,
-          }},
-          detalle: 'Descuentos y becas guardados al confirmar el cobro',
-        );
-      }
-      batch.update(ServicioDatosClub.socios.doc(docId), {
+      final cambiosSocio = <String, dynamic>{
         'descuentos_por_actividad': descuentosGuardados,
         'ultimo_mes_pago': nuevoUltimoMesStr,
         'al_dia': true,
         'porcentaje_descuento': 0,
         'fecha_ultimo_cobro_real': FieldValue.serverTimestamp(),
-      });
+        'ultima_operacion_cobro': operacionId,
+      };
 
       double montoTotalRecibo = 0;
       List<String> detallesParaElPDF = [];
@@ -1993,6 +2467,9 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
         double precioElegido =
             double.tryParse(preciosEditables[actividad]?.text ?? '0') ?? 0;
 
+        if (!precioElegido.isFinite || precioElegido < 0) {
+          throw StateError('El precio de $actividad no es válido.');
+        }
         double subtotalMensual =
             precioElegido - (precioElegido * descuento / 100);
         double subtotalTotal = subtotalMensual * mesesActividad;
@@ -2014,10 +2491,13 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
           mesBasePagado,
           cantidadMeses,
         );
-        batch.set(ServicioDatosClub.movimientos.doc(), {
+        escrituras[movimientos.doc()] = {
+          'operacion_cobro': operacionId,
           'tipo': 'ingreso',
           'monto': subtotalTotal,
-          'metodo': subtotalTotal == 0 ? 'Sin movimiento de dinero' : metodoPago,
+          'metodo': subtotalTotal == 0
+              ? 'Sin movimiento de dinero'
+              : metodoPago,
           'fecha_registro': FieldValue.serverTimestamp(),
           'admin_uid': userAdmin?.uid ?? '',
           'fecha': FieldValue.serverTimestamp(),
@@ -2029,20 +2509,74 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
           'admin_email': userAdmin?.email ?? 'Desconocido',
           'mes_correspondiente': mesesDelConcepto.last,
           'meses_correspondientes': mesesDelConcepto,
+        };
+      });
+
+      if (escrituras.isEmpty) throw StateError('No hay conceptos para cobrar.');
+      await db.runTransaction((tx) async {
+        final registro = await tx.get(auditoria.doc(operacionId));
+        if (registro.exists) return;
+        final actual = await tx.get(socioRef);
+        final estado = ControlCobroSocio.validar(
+          actual.data(),
+          socioData,
+          operacionId,
+        );
+        if (estado == EstadoCobro.yaRegistrado) return;
+        tx.update(socioRef, cambiosSocio);
+        for (final entrada in escrituras.entries) {
+          tx.set(entrada.key, entrada.value);
+        }
+        tx.set(auditoria.doc(operacionId), {
+          'accion': 'cobro',
+          'socio_id': docId,
+          'dni': socioData['dni'] ?? docId,
+          'nombre': socioData['nombre'] ?? '',
+          'apellido': socioData['apellido'] ?? '',
+          'familia_id': socioData['familia_id'] ?? '',
+          'es_titular': socioData['es_titular'] == true,
+          'usuario_uid': userAdmin?.uid ?? '',
+          'usuario_email': userAdmin?.email ?? '',
+          'fecha': FieldValue.serverTimestamp(),
+          'operacion_cobro': operacionId,
+          'detalle':
+              'Cobro confirmado: $nombreMesFormateado, $cantidadMeses mes(es)',
+          'cambios': {
+            'ultimo_mes_pago': {
+              'anterior': socioData['ultimo_mes_pago'],
+              'nuevo': nuevoUltimoMesStr,
+            },
+            'descuentos_por_actividad': {
+              'anterior': descuentosAnteriores,
+              'nuevo': descuentosGuardados,
+            },
+          },
         });
       });
 
-      await batch.commit();
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text("¡Pago registrado por $cantidadMeses mes(es)!"),
-            backgroundColor: Colors.green,
-            duration: const Duration(seconds: 2),
+      pagoConfirmado = true;
+      if (!mounted) return true;
+      final emitir = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Pago registrado correctamente'),
+          content: Text(
+            'Se guardó el cobro de $nombreMesFormateado por $cantidadMeses mes(es).\n\nNo hace falta volver a cobrar. También podés reimprimir el comprobante desde Caja y Finanzas.',
           ),
-        );
-      }
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cerrar'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Obtener comprobante'),
+            ),
+          ],
+        ),
+      );
+      if (emitir != true) return true;
 
       String textoMesPdf = cantidadMeses == 1
           ? nombreMesFormateado
@@ -2054,11 +2588,32 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
         textoMesPdf,
         detallesParaElPDF.join("\n"),
       );
+      return true;
     } catch (e) {
-      if (mounted)
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(SnackBar(content: Text("Error: $e")));
+      if (mounted) {
+        await showDialog<void>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text(
+              pagoConfirmado
+                  ? 'El pago ya está registrado'
+                  : 'No se confirmó el cobro',
+            ),
+            content: Text(
+              pagoConfirmado
+                  ? 'No vuelvas a cobrar. Podés reimprimir el comprobante desde Caja y Finanzas.'
+                  : '$e\n\nPodés reintentar esta misma operación. Si cerrás el formulario, revisá los movimientos antes de abrir un nuevo cobro.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Entendido'),
+              ),
+            ],
+          ),
+        );
+      }
+      return pagoConfirmado;
     }
   }
 
@@ -2353,6 +2908,7 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
 
                     List<String> listaActs = _obtenerActividadesSocio(data);
                     String txtActividades = listaActs.join(', ');
+                    final antiguedad = _textoAntiguedadSocio(data);
 
                     return Card(
                       margin: const EdgeInsets.symmetric(
@@ -2458,6 +3014,17 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
                                 Text(
                                   "$txtActividades • DNI: ${data['dni']}",
                                   style: const TextStyle(fontSize: 12),
+                                ),
+                                Text(
+                                  antiguedad,
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: antiguedad.contains(
+                                      'no registrada',
+                                    )
+                                        ? Colors.orange[800]
+                                        : Colors.grey[700],
+                                  ),
                                 ),
                                 if (esTitular) ...[
                                   const SizedBox(height: 2),
@@ -2614,7 +3181,7 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
                                   color: Colors.green,
                                   tooltip: "Cobrar",
                                   onPressed: () =>
-                                      _mostrarDialogoCobro(id, data),
+                                      _abrirCobro(id),
                                 ),
                                 IconButton(
                                   icon: const Icon(Icons.edit, size: 22),
@@ -2623,6 +3190,11 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
                                   onPressed: () => _irAFormularioFamilia(
                                     familiaId: familiaIdParaEditar,
                                   ),
+                                ),
+                                IconButton(
+                                  icon: const Icon(Icons.family_restroom, size: 22),
+                                  tooltip: 'Cambiar de familia',
+                                  onPressed: _procesando ? null : () => _cambiarFamilia(id),
                                 ),
                                 IconButton(
                                   icon: const Icon(Icons.delete, size: 22),

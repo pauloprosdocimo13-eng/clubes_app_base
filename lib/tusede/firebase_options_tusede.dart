@@ -13,7 +13,7 @@ class FirebaseOptionsTuSede {
   // NO reemplaza al Firebase actual de Güemes.
   static const FirebaseOptions android = FirebaseOptions(
     apiKey: 'AIzaSyCY2GcpvdPQ6qf5OXJce-4sI20toRaRvVM',
-    appId: '1:22406792089:android:5fb86e6f1ba37e1bca0908',
+    appId: '1:22406792089:android:365445bb2b839f4dca0908',
     messagingSenderId: '22406792089',
     projectId: 'tu-sede-app',
     storageBucket: 'tu-sede-app.firebasestorage.app',

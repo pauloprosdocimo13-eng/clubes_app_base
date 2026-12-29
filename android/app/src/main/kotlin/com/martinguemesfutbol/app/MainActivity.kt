@@ -31,7 +31,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         // Los flavors de clubes Legacy no exponen esta integración.
-        if (packageName != "com.prosdodigital.generico") return
+        if (packageName != "com.prosdodigital.tusede") return
         shortcutChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "tusede/club_shortcuts")
         shortcutChannel?.setMethodCallHandler { call, result ->
             when (call.method) {

@@ -45,7 +45,7 @@ void main() {
     'laloma': laloma.DefaultFirebaseOptions.android,
   };
   final paquetes = {
-    'generico': 'com.prosdodigital.generico',
+    'generico': 'com.prosdodigital.tusede',
     'guemes': 'com.martinguemesfutbol.app',
     'fatima': 'com.prosdodigital.fatima',
     'laloma': 'com.prosdodigital.laloma',

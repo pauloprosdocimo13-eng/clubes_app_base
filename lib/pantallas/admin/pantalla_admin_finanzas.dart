@@ -32,6 +32,40 @@ const List<String> _categoriasFinanzasBase = [
 
 const String _opcionAgregarCategoria = '__agregar_categoria__';
 
+List<String> _mesesAbonadosMovimiento(Map<String, dynamic> data) {
+  const nombresMeses = [
+    'Enero',
+    'Febrero',
+    'Marzo',
+    'Abril',
+    'Mayo',
+    'Junio',
+    'Julio',
+    'Agosto',
+    'Septiembre',
+    'Octubre',
+    'Noviembre',
+    'Diciembre',
+  ];
+
+  final guardados = data['meses_correspondientes'];
+  final valores = guardados is List && guardados.isNotEmpty
+      ? guardados
+      : [data['mes_correspondiente']];
+  final resultado = <String>[];
+
+  for (final valor in valores) {
+    final partes = valor.toString().trim().split('-');
+    if (partes.length != 2) continue;
+    final anio = int.tryParse(partes[0]);
+    final mes = int.tryParse(partes[1]);
+    if (anio == null || mes == null || mes < 1 || mes > 12) continue;
+    resultado.add('${nombresMeses[mes - 1]} $anio');
+  }
+
+  return resultado.toSet().toList();
+}
+
 class _RepositorioCategoriasFinanzas {
   static DocumentReference<Map<String, dynamic>> get _docRef =>
       ServicioDatosClub.categoriasFinanzasConfiguracion;
@@ -728,6 +762,8 @@ class _TabMovimientos extends StatelessWidget {
                                     cat,
                                     (data['fecha'] as Timestamp).toDate(),
                                     data['socio_nombre'],
+                                    mesesAbonados:
+                                        _mesesAbonadosMovimiento(data),
                                   );
                                 },
                               ),
@@ -2322,8 +2358,9 @@ Future<void> generarComprobantePDF(
   String metodo,
   String categoria,
   DateTime fecha,
-  String? socioNombre,
-) async {
+  String? socioNombre, {
+  List<String>? mesesAbonados,
+}) async {
   try {
     final pdf = pw.Document();
     final fechaActual = DateFormat('dd/MM/yyyy HH:mm').format(fecha);
@@ -2398,6 +2435,10 @@ Future<void> generarComprobantePDF(
                 pw.Text("Fecha de registro: $fechaActual"),
                 pw.Text("Categoría: $categoria"),
                 pw.Text("Método de pago: $metodo"),
+                if (mesesAbonados != null && mesesAbonados.isNotEmpty)
+                  pw.Text(
+                    "${mesesAbonados.length == 1 ? 'Mes abonado' : 'Meses abonados'}: ${mesesAbonados.join(', ')}",
+                  ),
                 if (socioNombre != null && socioNombre.isNotEmpty)
                   pw.Text("Socio Vinculado: $socioNombre"),
                 pw.SizedBox(height: 15),

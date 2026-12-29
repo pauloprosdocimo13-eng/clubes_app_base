@@ -43,16 +43,17 @@ service cloud.firestore {
         || (col == 'publicidad' && puede(['Publicidad']))
         || (col == 'tienda' && puede(['Tienda Oficial']))
         || (col == 'sorteos' && puede(['Gestionar Rifas']))
-        || (col == 'anuncios' && esAdministrador())
+        || (col == 'anuncios' && puede(['Consola en VIVO']))
         || (col in ['prode_fechas','prode_votos'] && puede(['Gestión Prode']))
         || (col == 'votaciones' && puede(['Votación Figura']))
         || (col == 'sugerencias' && esAdministrador());
     }
     function configPublica(id) {
-      return id in ['general','actividades','contacto','enlaces','stream','aviso_entrada','precios','reservas','versiones','visor_tv','jornada_actual'];
+      return id in ['general','actividades','contacto','enlaces','stream','aviso_entrada','precios','reservas','versiones','visor_tv','jornada_actual','visor_formacion','momento_tv'];
     }
     function configAcceso(id, lectura) {
       return esAdministrador()
+        || (id in ['visor_tv','jornada_actual','visor_formacion','momento_tv'] && puede(['Consola en VIVO']))
         || (id == 'permisos_roles' && lectura && personal())
         || (id == 'general' && puede(['Configurar Tiras','Configuración Club']))
         || (id in ['actividades','contacto'] && puede(['Configuración Club']))

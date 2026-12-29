@@ -1,9 +1,13 @@
 import '../tusede/servicios/servicio_configuracion_publica.dart';
+import 'package:flutter/foundation.dart' show kIsWeb, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 class ServicioVersion {
+  static bool get _esAndroid =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
   static bool esVersionMenor(String actual, String minima) {
     final vActual = actual.split('.').map((e) => int.tryParse(e) ?? 0).toList();
     final vMinima = minima.split('.').map((e) => int.tryParse(e) ?? 0).toList();
@@ -18,6 +22,8 @@ class ServicioVersion {
   }
 
   static Future<bool> requiereActualizacion() async {
+    if (!_esAndroid) return false;
+
     try {
       final data = await ServicioConfiguracionPublica().cargarDocumento(
         'versiones',
@@ -46,6 +52,8 @@ class ServicioVersion {
   }
 
   static Future<void> mostrarBloqueoSiCorresponde(BuildContext context) async {
+    if (!_esAndroid) return;
+
     try {
       final data = await ServicioConfiguracionPublica().cargarDocumento(
         'versiones',

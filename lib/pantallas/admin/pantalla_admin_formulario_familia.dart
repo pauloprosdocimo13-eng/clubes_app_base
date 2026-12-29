@@ -894,6 +894,7 @@ class _PantallaAdminFormularioFamiliaState
 
         dataTitular['al_dia'] = false;
         dataTitular['ultimo_mes_pago'] = ultimoMesPagoStr;
+        dataTitular['fecha_alta'] = FieldValue.serverTimestamp();
         dataTitular['creado_el'] = FieldValue.serverTimestamp();
         dataTitular['creado_por_email'] = adminEmail;
         dataTitular['creado_por_uid'] = adminUid;
@@ -984,6 +985,7 @@ class _PantallaAdminFormularioFamiliaState
             dataHijo['al_dia'] = false;
           }
 
+          dataHijo['fecha_alta'] = FieldValue.serverTimestamp();
           dataHijo['creado_el'] = FieldValue.serverTimestamp();
           dataHijo['creado_por_email'] = adminEmail;
           dataHijo['creado_por_uid'] = adminUid;

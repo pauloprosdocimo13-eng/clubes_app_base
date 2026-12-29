@@ -15,6 +15,8 @@ before(async()=>{
   for(const col of ['sorteos','prode_votos','socios','movimientos','auditoria_socios','reservas','sugerencias','_seguridad_carnet_publico']) await setDoc(doc(d,`${col}/privado`),{dni:'11222333',email:'privado'});
   await setDoc(doc(d,'noticias/publica'),{titulo:'Noticia'});
   await setDoc(doc(d,'configuracion/general'),{nombre:'Club'});
+  await setDoc(doc(d,'configuracion/visor_formacion'),{formacion:[]});
+  await setDoc(doc(d,'configuracion/momento_tv'),{estado:'INACTIVO'});
   await setDoc(doc(d,'configuracion/seguridad'),{clave_egresos:'no-publicar'});
   await setDoc(doc(d,'prode_fechas/abierta'),{estado:'ABIERTA'});
   await setDoc(doc(d,'prode_fechas/cerrada'),{estado:'CERRADA'});
@@ -29,6 +31,14 @@ test('anónimos, cuentas sin rol e inactivas no leen datos privados',async()=>{
   await assertFails(setDoc(doc(d,'socios/nuevo'),{nombre:'No'}));
   await assertSucceeds(getDoc(doc(d,'noticias/publica')));
   await assertSucceeds(getDoc(doc(d,'configuracion/general')));
+ }
+});
+
+test('la TV puede leer formación y estado del minuto sin escribirlos',async()=>{
+ const d=env.unauthenticatedContext().firestore();
+ for(const id of ['visor_formacion','momento_tv']) {
+  await assertSucceeds(getDoc(doc(d,`configuracion/${id}`)));
+  await assertFails(setDoc(doc(d,`configuracion/${id}`),{estado:'alterado'}));
  }
 });
 test('caja opera socios y movimientos pero no roles ni deportes',async()=>{
