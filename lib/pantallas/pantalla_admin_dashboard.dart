@@ -1,3 +1,4 @@
+import '../servicios/clave_cuenta_guemes.dart';
 import 'package:flutter/material.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import '../../configuracion/configuracion_app.dart';
@@ -275,7 +276,14 @@ class _PantallaAdminDashboardState extends State<PantallaAdminDashboard> {
         backgroundColor: Colors.grey[900],
         foregroundColor: Colors.white,
         actions: [
+          if (!_usaCentral && widget.config.clubIdTuSede == 'guemes')
+            IconButton(
+              tooltip: 'Cambiar mi contraseña',
+              icon: const Icon(Icons.lock_outline),
+              onPressed: () => ClaveCuentaGuemes.mostrarCambio(context),
+            ),
           IconButton(
+            tooltip: 'Cerrar sesión',
             icon: const Icon(Icons.logout),
             onPressed: () => _cerrarSesion(context),
           ),

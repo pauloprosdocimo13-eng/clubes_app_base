@@ -157,3 +157,5 @@ exports.votarFiguraGuemes = require("./voto_publico_guemes").votarFiguraGuemes;
 exports.entretenimientoGuemes = require("./entretenimiento_guemes").entretenimientoGuemes;
 
 exports.autorizarImagenGuemes = require("./autorizar_imagen_guemes").autorizarImagenGuemes;
+
+exports.restablecerClaveGuemes = require("./restablecer_clave_guemes").restablecerClaveGuemes;

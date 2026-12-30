@@ -1,3 +1,4 @@
+import '../servicios/clave_cuenta_guemes.dart';
 import 'dart:async';
 
 import 'package:firebase_auth/firebase_auth.dart';
@@ -116,7 +117,7 @@ class _PantallaLoginAdminState extends State<PantallaLoginAdmin> {
     });
   }
 
-  Future<void> _recuperarClaveCentral() async {
+  Future<void> _recuperarClave() async {
     if (_cargando) return;
     final email = _emailController.text.trim();
     if (email.isEmpty) {
@@ -128,7 +129,11 @@ class _PantallaLoginAdminState extends State<PantallaLoginAdmin> {
     }
     setState(() => _cargando = true);
     try {
-      await ServicioFirebaseTuSede.auth.sendPasswordResetEmail(email: email);
+      if (_usaCentral) {
+        await ServicioFirebaseTuSede.auth.sendPasswordResetEmail(email: email);
+      } else {
+        await ClaveCuentaGuemes.enviarEnlace(email);
+      }
       if (mounted) {
         _mostrarMensaje(
           'Si el correo corresponde a una cuenta, recibirás un enlace. Revisá también Spam.',
@@ -320,9 +325,9 @@ class _PantallaLoginAdminState extends State<PantallaLoginAdmin> {
                       : 'Acceso administrativo',
                   style: const TextStyle(color: Colors.grey, fontSize: 12),
                 ),
-                if (_usaCentral)
+                if (_usaCentral || widget.config.clubIdTuSede == 'guemes')
                   TextButton(
-                    onPressed: _cargando ? null : _recuperarClaveCentral,
+                    onPressed: _cargando ? null : _recuperarClave,
                     child: const Text('Establecer o recuperar mi contraseña'),
                   ),
                 const SizedBox(height: 30),

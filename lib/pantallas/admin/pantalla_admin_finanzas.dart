@@ -14,6 +14,7 @@ import 'package:pdf/widgets.dart' as pw;
 import '../../configuracion/configuracion_app.dart';
 import '../../configuracion/admin_permisos.dart';
 import '../../servicios/fecha_caja.dart';
+import '../../servicios/anulacion_cobro_socio.dart';
 import '../../servicios/exportacion_caja.dart';
 import '../../tusede/servicios/servicio_datos_club.dart';
 import '../../tusede/servicios/contexto_club.dart';
@@ -165,6 +166,7 @@ class _PantallaAdminFinanzasState extends State<PantallaAdminFinanzas>
   );
   DateTime _fechaFin = DateTime.now();
 
+  String _rol = '';
   String? _filtroCategoria;
   String _filtroTexto = "";
   List<String> _categoriasFinanzas = List<String>.from(_categoriasFinanzasBase);
@@ -174,6 +176,12 @@ class _PantallaAdminFinanzasState extends State<PantallaAdminFinanzas>
     super.initState();
     _tabController = TabController(length: 3, vsync: this);
     _cargarCategoriasFinanzas();
+    _cargarRol();
+  }
+
+  Future<void> _cargarRol() async {
+    final rol = await AdminPermisos.obtenerRol();
+    if (mounted) setState(() => _rol = rol.trim().toLowerCase());
   }
 
   Future<void> _cargarCategoriasFinanzas() async {
@@ -328,6 +336,7 @@ class _PantallaAdminFinanzasState extends State<PantallaAdminFinanzas>
         controller: _tabController,
         children: [
           _TabMovimientos(
+            rol: _rol,
             config: widget.config,
             fechaInicio: _fechaInicio,
             fechaFin: _fechaFin,
@@ -361,6 +370,7 @@ class _PantallaAdminFinanzasState extends State<PantallaAdminFinanzas>
 // TAB 1: LISTADO Y REPORTES
 // =========================================================================
 class _TabMovimientos extends StatelessWidget {
+  final String rol;
   final ConfiguracionApp config;
   final DateTime fechaInicio;
   final DateTime fechaFin;
@@ -368,6 +378,7 @@ class _TabMovimientos extends StatelessWidget {
   final String filtroTexto;
 
   const _TabMovimientos({
+    required this.rol,
     required this.config,
     required this.fechaInicio,
     required this.fechaFin,
@@ -375,11 +386,143 @@ class _TabMovimientos extends StatelessWidget {
     required this.filtroTexto,
   });
 
+  bool _esAnterior(Map<String, dynamic> data) {
+    final fecha = data['fecha'];
+    if (fecha is! Timestamp) return true;
+    final dia = FechaCaja.ahoraArgentina(fecha.toDate());
+    final hoy = FechaCaja.ahoraArgentina();
+    return DateTime(
+      dia.year,
+      dia.month,
+      dia.day,
+    ).isBefore(DateTime(hoy.year, hoy.month, hoy.day));
+  }
+
+  bool _puedeBorrar(Map<String, dynamic> data, String rolActual) =>
+      !_esAnterior(data) ||
+      rolActual == AdminPermisos.admin ||
+      rolActual == AdminPermisos.tesoreria;
+
+  Future<void> _anularCobro(
+    BuildContext context,
+    String id,
+    Map<String, dynamic> data,
+  ) async {
+    if ((await AdminPermisos.obtenerRol()).trim().toLowerCase() !=
+            AdminPermisos.admin ||
+        !context.mounted)
+      return;
+    final operacion = data['operacion_cobro'];
+    final socio = data['socio_id'];
+    final meses = AnulacionCobroSocio.meses(data);
+    if (operacion is! String ||
+        operacion.isEmpty ||
+        socio is! String ||
+        socio.isEmpty ||
+        meses.isEmpty) {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Cobro anterior sin identificación completa'),
+          content: const Text(
+            'Este registro no tiene la operación y los meses necesarios para anularlo con seguridad. Revisá el cobro original antes de corregirlo.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cerrar'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+    var mes = meses.first;
+    var motivo = '';
+    final confirmar = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, actualizar) => AlertDialog(
+          title: const Text('Anular mes cobrado'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text('Socio: ${data['socio_nombre'] ?? ''}'),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  value: mes,
+                  decoration: const InputDecoration(labelText: 'Mes a anular'),
+                  items: meses
+                      .map((m) => DropdownMenuItem(value: m, child: Text(m)))
+                      .toList(),
+                  onChanged: (m) {
+                    if (m != null) actualizar(() => mes = m);
+                  },
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  decoration: const InputDecoration(
+                    labelText: 'Motivo de la anulación',
+                  ),
+                  onChanged: (valor) => actualizar(() => motivo = valor),
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  'Se anularán todos los conceptos de ese mes en esta operación. El mes volverá a quedar pendiente.',
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: motivo.trim().isEmpty
+                  ? null
+                  : () => Navigator.pop(ctx, true),
+              child: const Text('Confirmar anulación'),
+            ),
+          ],
+        ),
+      ),
+    );
+    final detalle = motivo.trim();
+    if (confirmar != true || !context.mounted) return;
+    try {
+      await AnulacionCobroSocio.anular(
+        movimientoId: id,
+        operacionId: operacion,
+        socioId: socio,
+        mes: mes,
+        motivo: detalle,
+      );
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Mes anulado. El socio podrá volver a pagarlo.'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('No se pudo anular el cobro: $e')),
+        );
+      }
+    }
+  }
+
   Future<void> _borrarMovimiento(
     BuildContext context,
     String id,
     Map<String, dynamic> data,
   ) async {
+    final rolActual = (await AdminPermisos.obtenerRol()).trim().toLowerCase();
+    if (!context.mounted || !_puedeBorrar(data, rolActual)) return;
     final motivoCtrl = TextEditingController();
     final usuarioCtrl = TextEditingController();
 
@@ -762,23 +905,42 @@ class _TabMovimientos extends StatelessWidget {
                                     cat,
                                     (data['fecha'] as Timestamp).toDate(),
                                     data['socio_nombre'],
-                                    mesesAbonados:
-                                        _mesesAbonadosMovimiento(data),
+                                    mesesAbonados: _mesesAbonadosMovimiento(
+                                      data,
+                                    ),
                                   );
                                 },
                               ),
-                              IconButton(
-                                icon: const Icon(
-                                  Icons.delete,
-                                  color: Colors.red,
+                              if (!ServicioDatosClub.usaTuSedeCentral &&
+                                  AnulacionCobroSocio.esCobro(data) &&
+                                  rol == AdminPermisos.admin)
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.undo,
+                                    color: Colors.red,
+                                  ),
+                                  tooltip: 'Anular mes cobrado',
+                                  onPressed: () => _anularCobro(
+                                    context,
+                                    docs[index].id,
+                                    data,
+                                  ),
+                                )
+                              else if ((ServicioDatosClub.usaTuSedeCentral ||
+                                      !AnulacionCobroSocio.esCobro(data)) &&
+                                  _puedeBorrar(data, rol))
+                                IconButton(
+                                  icon: const Icon(
+                                    Icons.delete,
+                                    color: Colors.red,
+                                  ),
+                                  tooltip: 'Anular registro',
+                                  onPressed: () => _borrarMovimiento(
+                                    context,
+                                    docs[index].id,
+                                    data,
+                                  ),
                                 ),
-                                tooltip: "Anular Registro",
-                                onPressed: () => _borrarMovimiento(
-                                  context,
-                                  docs[index].id,
-                                  data,
-                                ),
-                              ),
                             ],
                           ),
                         );

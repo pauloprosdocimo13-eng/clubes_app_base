@@ -70,26 +70,76 @@ service cloud.firestore {
         && (request.resource.data.fecha - duration.value(3, 'h')).date()
           == (request.time - duration.value(3, 'h')).date();
     }
-    function fechaMovimientoValida() {
-      return request.method == 'delete'
-        || (request.method == 'create'
-          && (request.resource.data.get('tipo', '') != 'ingreso'
-            || puede(['Cambiar fecha de ingresos']) || ingresoHoy())
-          && (request.resource.data.get('origen', '') != 'manual'
-            || (request.resource.data.fecha_registro == request.time
-              && request.resource.data.admin_uid == request.auth.uid)))
-        || (request.method == 'update'
-          && !request.resource.data.diff(resource.data).affectedKeys()
-            .hasAny(['fecha_registro', 'admin_uid', 'admin_email'])
-          && (esAdministrador()
-            || (puede(['Cambiar fecha de ingresos'])
-              && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['tipo']))
-            || (resource.data.get('tipo', '') != 'ingreso'
-              && request.resource.data.get('tipo', '') != 'ingreso')
-            || !request.resource.data.diff(resource.data).affectedKeys().hasAny(['fecha', 'tipo'])));
+    function puedeBorrarAnterior() {
+      return personal() && perfil().rol in ['admin', 'tesoreria'];
     }
-
-
+    function fechaAnterior(data) {
+      return !(data.get('fecha', null) is timestamp)
+        || (data.fecha - duration.value(3, 'h')).date()
+          < (request.time - duration.value(3, 'h')).date();
+    }
+    function esCobro(data) {
+      return (data.get('operacion_cobro', '') is string
+          && data.get('operacion_cobro', '').size() > 0)
+        || (data.get('tipo', '') == 'ingreso'
+          && data.get('categoria', '') == 'Cuotas'
+          && data.get('socio_id', null) is string);
+    }
+    function movimientoNuevoValido() {
+      return (request.resource.data.get('tipo', '') != 'ingreso'
+          || puede(['Cambiar fecha de ingresos']) || ingresoHoy())
+        && (request.resource.data.get('origen', '') != 'manual'
+          || (request.resource.data.fecha_registro == request.time
+            && request.resource.data.admin_uid == request.auth.uid));
+    }
+    function movimientoEditable() {
+      let cambios = request.resource.data.diff(resource.data).affectedKeys();
+      return !esCobro(resource.data) && !esCobro(request.resource.data)
+        && (!fechaAnterior(resource.data) || puedeBorrarAnterior())
+        && !cambios.hasAny(['fecha_registro', 'admin_uid', 'admin_email'])
+        && (esAdministrador()
+          || (puede(['Cambiar fecha de ingresos']) && !cambios.hasAny(['tipo']))
+          || (resource.data.get('tipo', '') != 'ingreso'
+            && request.resource.data.get('tipo', '') != 'ingreso')
+          || !cambios.hasAny(['fecha', 'tipo']));
+    }
+    function anulacionValida(id) {
+      let auditoria = getAfter(/databases/$(database)/documents/auditoria_socios/$('anulacion_' + id)).data;
+      let socio = getAfter(/databases/$(database)/documents/socios/$(resource.data.socio_id)).data;
+      return esAdministrador()
+        && resource.data.get('operacion_cobro', '') is string
+        && resource.data.get('operacion_cobro', '') != ''
+        && auditoria.accion == 'anulacion_cobro'
+        && auditoria.movimiento_id == id
+        && auditoria.operacion_cobro == resource.data.operacion_cobro
+        && auditoria.socio_id == resource.data.socio_id
+        && auditoria.usuario_uid == request.auth.uid
+        && auditoria.fecha == request.time
+        && socio.ultima_anulacion_cobro == auditoria.operacion_anulacion;
+    }
+    function cobroRegistrado(socioId) {
+      let operacion = request.resource.data.get('ultima_operacion_cobro', '');
+      let auditoria = getAfter(/databases/$(database)/documents/auditoria_socios/$(operacion)).data;
+      let anteriores = resource.data.get('meses_cobro_anulados', []);
+      let nuevos = request.resource.data.get('meses_cobro_anulados', []);
+      return operacion is string && operacion != ''
+        && auditoria.accion == 'cobro' && auditoria.socio_id == socioId
+        && auditoria.usuario_uid == request.auth.uid && auditoria.fecha == request.time
+        && (anteriores.size() == 0
+          || (nuevos.size() < anteriores.size()
+            && auditoria.get('meses_cobrados', []).toSet().hasAll(
+              anteriores.toSet().difference(nuevos.toSet()))));
+    }
+    function cambiosSocioPermitidos(id) {
+      let cambios = request.resource.data.diff(resource.data).affectedKeys();
+      let anteriores = resource.data.get('meses_cobro_anulados', []);
+      let nuevos = request.resource.data.get('meses_cobro_anulados', []);
+      return esAdministrador()
+        || (!cambios.hasAny(['ultima_anulacion_cobro'])
+          && (!cambios.hasAny(['ultimo_mes_pago', 'meses_cobro_anulados', 'ultima_operacion_cobro'])
+            || (anteriores is list && nuevos is list && nuevos.hasOnly(anteriores)
+              && cobroRegistrado(id))));
+    }
 
     match /permisos_admin/{email} {
       allow get: if esAdministrador() || (autenticado() && request.auth.token.email == email);
@@ -99,13 +149,39 @@ service cloud.firestore {
       allow read: if configPublica(id) || configAcceso(id, true);
       allow write: if configAcceso(id, false);
     }
+    match /movimientos/{id} {
+      allow read: if acceso('movimientos', true);
+      allow create: if acceso('movimientos', false) && movimientoNuevoValido();
+      allow update: if acceso('movimientos', false) && movimientoEditable();
+      allow delete: if acceso('movimientos', false)
+        && (esCobro(resource.data) ? anulacionValida(id)
+          : (!fechaAnterior(resource.data) || puedeBorrarAnterior()));
+    }
+    match /socios/{id} {
+      allow read: if acceso('socios', true);
+      allow create: if acceso('socios', false);
+      allow update: if acceso('socios', false) && cambiosSocioPermitidos(id);
+      allow delete: if acceso('socios', false);
+    }
+    match /auditoria_socios/{id} {
+      allow read: if acceso('auditoria_socios', true);
+      allow create: if acceso('auditoria_socios', false)
+        && request.resource.data.usuario_uid == request.auth.uid
+        && request.resource.data.fecha == request.time
+        && (request.resource.data.get('accion', '') != 'anulacion_cobro' || esAdministrador());
+      allow update, delete: if false;
+    }
+    match /movimientos_eliminados/{id} {
+      allow read: if acceso('movimientos_eliminados', true);
+      allow create: if acceso('movimientos_eliminados', false)
+        && (!('mes_anulado' in request.resource.data) || esAdministrador());
+      allow update, delete: if esAdministrador();
+    }
     match /{col}/{id} {
       allow read: if publica(col) || acceso(col, true);
-      allow create, update, delete: if acceso(col, false)
-        && (col != 'movimientos' || fechaMovimientoValida())
-        && (col != 'auditoria_socios' || (request.method == 'create'
-          && request.resource.data.usuario_uid == request.auth.uid
-          && request.resource.data.fecha == request.time));
+      allow create, update, delete: if !(col in
+        ['movimientos','socios','auditoria_socios','movimientos_eliminados'])
+        && acceso(col, false);
     }
     // Formularios públicos: solo alta y campos acotados; nunca lectura del buzón.
     match /sugerencias/{id} {

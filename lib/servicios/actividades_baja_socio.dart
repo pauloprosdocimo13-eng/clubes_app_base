@@ -98,9 +98,30 @@ Map<String, dynamic> cambiosActividadesRestauracion(
   };
 }
 
+List<String> mesesCobroAnulados(Map<String, dynamic> datos) {
+  final raw = datos['meses_cobro_anulados'];
+  if (raw is! List) return [];
+  final meses =
+      raw
+          .whereType<String>()
+          .where((m) => RegExp(r'^\d{4}-(0[1-9]|1[0-2])$').hasMatch(m))
+          .toSet()
+          .toList()
+        ..sort();
+  return meses;
+}
+
 DateTime primerMesPendiente(Map<String, dynamic> datos, DateTime ahora) {
   final ultimo = _fecha(datos['ultimo_mes_pago']);
-  if (ultimo != null) return DateTime(ultimo.year, ultimo.month + 1);
+  final anulados = mesesCobroAnulados(datos);
+  if (ultimo != null) {
+    final siguiente = DateTime(ultimo.year, ultimo.month + 1);
+    final pendiente = anulados.isEmpty ? null : _fecha(anulados.first);
+    return pendiente != null && pendiente.isBefore(siguiente)
+        ? DateTime(pendiente.year, pendiente.month)
+        : siguiente;
+  }
+  if (anulados.isNotEmpty) return _fecha(anulados.first)!;
   final historial = historialBajas(datos);
   final inicio =
       _fecha(datos['primer_mes_cobro']) ??

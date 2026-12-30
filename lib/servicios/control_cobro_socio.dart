@@ -16,6 +16,7 @@ class ControlCobroSocio {
     }
     for (final campo in [
       'ultimo_mes_pago',
+      'meses_cobro_anulados',
       'fecha_ultimo_cobro_real',
       'ultima_operacion_cobro',
       'actividades',

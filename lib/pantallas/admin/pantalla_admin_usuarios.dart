@@ -1,3 +1,4 @@
+import '../../servicios/clave_cuenta_guemes.dart';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -24,6 +25,9 @@ class _PantallaAdminUsuariosState extends State<PantallaAdminUsuarios> {
   String _busqueda = '';
 
   bool _creandoUsuario = false;
+
+  bool get _clavesGuemes => widget.config.clubIdTuSede == 'guemes' &&
+      !ServicioDatosClub.usaTuSedeCentral;
 
   bool _esSuperAdminTuSede = false;
 
@@ -130,7 +134,10 @@ class _PantallaAdminUsuariosState extends State<PantallaAdminUsuarios> {
 
       await FirebaseAuth.instanceFor(
         app: appTemporal,
-      ).createUserWithEmailAndPassword(email: email, password: password);
+      ).createUserWithEmailAndPassword(
+        email: email,
+        password: password,
+      );
 
       await FirebaseFirestore.instance
           .collection('permisos_admin')
@@ -144,12 +151,8 @@ class _PantallaAdminUsuariosState extends State<PantallaAdminUsuarios> {
 
       if (mounted) {
         Navigator.pop(context);
-
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('¡Usuario creado con éxito!'),
-            backgroundColor: Colors.green,
-          ),
+          const SnackBar(content: Text('Usuario creado con éxito.')),
         );
       }
     } on FirebaseAuthException catch (e) {
@@ -191,6 +194,9 @@ class _PantallaAdminUsuariosState extends State<PantallaAdminUsuarios> {
     }
   }
 
+  Future<void> _restablecerClave(String email) =>
+      ClaveCuentaGuemes.mostrarRestablecimiento(context, email);
+
   // ============================================================
   // DIÁLOGO NUEVO USUARIO
   // ============================================================
@@ -201,6 +207,7 @@ class _PantallaAdminUsuariosState extends State<PantallaAdminUsuarios> {
     final emailCtrl = TextEditingController();
 
     final passCtrl = TextEditingController();
+    final confirmarPassCtrl = TextEditingController();
 
     String rolSeleccionado = 'administracion';
 
@@ -235,12 +242,18 @@ class _PantallaAdminUsuariosState extends State<PantallaAdminUsuarios> {
 
                     TextField(
                       controller: passCtrl,
-                      decoration: const InputDecoration(
-                        labelText: 'Contraseña (min 6)',
-                        prefixIcon: Icon(Icons.lock),
+                      decoration: InputDecoration(
+                        labelText: _clavesGuemes ? 'Contraseña inicial (mínimo 8)' : 'Contraseña (min 6)',
+                        prefixIcon: const Icon(Icons.lock),
                       ),
                       obscureText: true,
                     ),
+                    if (_clavesGuemes)
+                      TextField(
+                        controller: confirmarPassCtrl,
+                        decoration: const InputDecoration(labelText: 'Repetir contraseña'),
+                        obscureText: true,
+                      ),
 
                     const SizedBox(height: 15),
 
@@ -312,7 +325,7 @@ class _PantallaAdminUsuariosState extends State<PantallaAdminUsuarios> {
                   ),
                   onPressed: _creandoUsuario
                       ? null
-                      : () {
+                      : () async {
                           if (nombreCtrl.text.isEmpty ||
                               emailCtrl.text.isEmpty ||
                               passCtrl.text.isEmpty) {
@@ -329,12 +342,23 @@ class _PantallaAdminUsuariosState extends State<PantallaAdminUsuarios> {
                             return;
                           }
 
-                          _crearNuevoUsuarioAuth(
+                          if (_clavesGuemes && (passCtrl.text.length < 8 ||
+                              passCtrl.text.length > 128 || passCtrl.text != confirmarPassCtrl.text)) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('La clave debe tener entre 8 y 128 caracteres y ambas entradas deben coincidir.')),
+                            );
+                            return;
+                          }
+                          if (_creandoUsuario) return;
+                          final operacion = _crearNuevoUsuarioAuth(
                             nombreCtrl.text.trim(),
                             emailCtrl.text.trim().toLowerCase(),
-                            passCtrl.text.trim(),
+                            _clavesGuemes ? passCtrl.text : passCtrl.text.trim(),
                             rolSeleccionado,
                           );
+                          setStateDialog(() {});
+                          await operacion;
+                          if (context.mounted) setStateDialog(() {});
                         },
                   child: _creandoUsuario
                       ? const SizedBox(
@@ -515,10 +539,19 @@ class _PantallaAdminUsuariosState extends State<PantallaAdminUsuarios> {
                         ),
                         subtitle: Text(email),
                         trailing: PopupMenuButton<String>(
-                          onSelected: (nuevoRol) {
-                            _cambiarRol(email, nuevoRol);
+                          onSelected: (opcion) {
+                            if (opcion == '__restablecer_clave__') {
+                              _restablecerClave(email);
+                            } else {
+                              _cambiarRol(email, opcion);
+                            }
                           },
-                          itemBuilder: (context) => const [
+                          itemBuilder: (context) => [
+                            if (_clavesGuemes)
+                              const PopupMenuItem(
+                                value: '__restablecer_clave__',
+                                child: Text('Restablecer contraseña'),
+                              ),
                             PopupMenuItem(
                               value: 'admin',
                               child: Text('Súper Admin'),

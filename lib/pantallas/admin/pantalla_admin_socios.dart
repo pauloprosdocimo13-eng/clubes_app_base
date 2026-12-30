@@ -2065,17 +2065,21 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
                               DropdownButton<int>(
                                 value: cantidadMesesAPagar,
                                 underline: const SizedBox(),
-                                items: List.generate(12, (i) => i + 1).map((e) {
-                                  return DropdownMenuItem<int>(
-                                    value: e,
-                                    child: Text(
-                                      "$e mes${e > 1 ? 'es' : ''}",
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                  );
-                                }).toList(),
+                                items:
+                                    List.generate(
+                                      mesesCobroAnulados(data).isEmpty ? 12 : 1,
+                                      (i) => i + 1,
+                                    ).map((e) {
+                                      return DropdownMenuItem<int>(
+                                        value: e,
+                                        child: Text(
+                                          "$e mes${e > 1 ? 'es' : ''}",
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                      );
+                                    }).toList(),
                                 onChanged: (val) {
                                   setStateDialog(() {
                                     cantidadMesesAPagar = val!;
@@ -2085,6 +2089,13 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
                             ],
                           ),
                         ),
+                        if (mesesCobroAnulados(data).isNotEmpty)
+                          const Padding(
+                            padding: EdgeInsets.only(top: 8),
+                            child: Text(
+                              'Hay un mes anulado pendiente. Se cobrará de a un mes para evitar duplicar pagos.',
+                            ),
+                          ),
                         const SizedBox(height: 10),
 
                         Row(
@@ -2428,8 +2439,27 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
         1,
       );
 
-      String nuevoUltimoMesStr =
-          "${mesFinalCubierto.year}-${mesFinalCubierto.month.toString().padLeft(2, '0')}";
+      final mesFinalStr = mesCuota(mesFinalCubierto);
+      final ultimoAnterior = (socioData['ultimo_mes_pago'] ?? '').toString();
+      final nuevoUltimoMesStr = ultimoAnterior.compareTo(mesFinalStr) > 0
+          ? ultimoAnterior
+          : mesFinalStr;
+      final mesesPagados = {
+        for (var i = 0; i < cantidadMeses; i++)
+          mesCuota(DateTime(mesBasePagado.year, mesBasePagado.month + i)),
+      };
+      final anuladosRestantes = mesesCobroAnulados(
+        socioData,
+      ).where((mes) => !mesesPagados.contains(mes)).toList();
+      final siguientePendiente = primerMesPendiente({
+        ...socioData,
+        'ultimo_mes_pago': nuevoUltimoMesStr,
+        'meses_cobro_anulados': anuladosRestantes,
+      }, DateTime.now());
+      final ahora = DateTime.now();
+      final alDia = siguientePendiente.isAfter(
+        DateTime(ahora.year, ahora.month),
+      );
 
       final socioRef = ServicioDatosClub.socios.doc(docId);
       final movimientos = ServicioDatosClub.movimientos;
@@ -2447,7 +2477,8 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
       final cambiosSocio = <String, dynamic>{
         'descuentos_por_actividad': descuentosGuardados,
         'ultimo_mes_pago': nuevoUltimoMesStr,
-        'al_dia': true,
+        'meses_cobro_anulados': anuladosRestantes,
+        'al_dia': alDia,
         'porcentaje_descuento': 0,
         'fecha_ultimo_cobro_real': FieldValue.serverTimestamp(),
         'ultima_operacion_cobro': operacionId,
@@ -2539,6 +2570,7 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
           'usuario_email': userAdmin?.email ?? '',
           'fecha': FieldValue.serverTimestamp(),
           'operacion_cobro': operacionId,
+          'meses_cobrados': mesesPagados.toList()..sort(),
           'detalle':
               'Cobro confirmado: $nombreMesFormateado, $cantidadMeses mes(es)',
           'cambios': {
@@ -2619,9 +2651,12 @@ class _PantallaAdminSociosState extends State<PantallaAdminSocios> {
 
   Map<String, dynamic> _obtenerEstado(Map<String, dynamic> data) {
     String ultimoMes = data['ultimo_mes_pago'] ?? '';
-    if (ultimoMes.isEmpty) return {'texto': 'SIN PAGO', 'color': Colors.grey};
+    if (ultimoMes.isEmpty && mesesCobroAnulados(data).isEmpty) {
+      return {'texto': 'SIN PAGO', 'color': Colors.grey};
+    }
     try {
-      DateTime fechaPago = DateTime.parse("$ultimoMes-01");
+      final siguiente = primerMesPendiente(data, DateTime.now());
+      DateTime fechaPago = DateTime(siguiente.year, siguiente.month - 1, 1);
       DateTime ahora = DateTime.now();
       int diff =
           (ahora.year * 12 + ahora.month) -

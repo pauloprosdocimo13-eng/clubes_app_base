@@ -1,3 +1,4 @@
+import '../../servicios/clave_cuenta_guemes.dart';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
@@ -436,6 +437,13 @@ class _PantallaAdminDesktopState extends State<PantallaAdminDesktop> {
                     ),
 
                     const Divider(color: Colors.white10),
+                    if (!_usaCentral && widget.config.clubIdTuSede == 'guemes')
+                      ListTile(
+                        leading: const Icon(Icons.lock_outline, color: Colors.white54),
+                        title: const Text('Cambiar mi contraseña',
+                          style: TextStyle(color: Colors.white54, fontSize: 14)),
+                        onTap: () => ClaveCuentaGuemes.mostrarCambio(context),
+                      ),
                     ListTile(
                       leading: const Icon(Icons.logout, color: Colors.white54),
                       title: const Text(
